@@ -527,6 +527,7 @@ namespace BitTorrent
         struct MoveStorageJob
         {
             lt::torrent_handle torrentHandle;
+            Path sourcePath;
             Path path;
             MoveStorageMode mode {};
             MoveStorageContext context {};
@@ -626,7 +627,9 @@ namespace BitTorrent
         void endAlertSequence(int alertType, qsizetype alertCount);
 
         void moveTorrentStorage(const MoveStorageJob &job) const;
-        void handleMoveTorrentStorageJobFinished(const Path &newPath);
+        void dispatchMoveStorageJobs();
+        bool moveStorageJobConflicts(const MoveStorageJob &job) const;
+        void handleMoveTorrentStorageJobFinished(const MoveStorageJob &finishedJob, const Path &newPath);
         void processPendingFinishedTorrents();
 
         void loadCategories();
@@ -855,6 +858,7 @@ namespace BitTorrent
         CacheStatus m_cacheStatus;
 
         QList<MoveStorageJob> m_moveStorageQueue;
+        QList<MoveStorageJob> m_activeMoveStorageJobs;
 
         QString m_lastExternalIPv4Address;
         QString m_lastExternalIPv6Address;
