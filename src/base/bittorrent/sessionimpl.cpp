@@ -75,6 +75,7 @@
 #include <QPromise>
 #include <QRegularExpression>
 #include <QString>
+#include <QStorageInfo>
 #include <QThread>
 #include <QTimer>
 #include <QUuid>
@@ -321,6 +322,24 @@ namespace
             Q_UNREACHABLE();
             break;
         }
+    }
+
+    // Returns a string identifying the storage volume (drive) of the given path.
+    // Walks up to the nearest existing ancestor so it works for paths that don't exist yet.
+    QString storageDrive(const Path &path)
+    {
+        QString pathStr = path.toString();
+        while (!pathStr.isEmpty())
+        {
+            const QStorageInfo info(pathStr);
+            if (info.isValid())
+                return info.rootPath();
+            const int slash = pathStr.lastIndexOf(u'/');
+            if (slash <= 0)
+                break;
+            pathStr.truncate(slash);
+        }
+        return path.rootItem().toString();
     }
 
 #ifdef QBT_USES_LIBTORRENT2
@@ -2522,12 +2541,15 @@ bool SessionImpl::removeTorrent(const TorrentID &id, const TorrentRemoveOption d
         m_removingTorrents[torrentID] = {torrentName, torrent->actualStorageLocation(), {}, deleteOption};
 
         const lt::torrent_handle nativeHandle {torrent->nativeHandle()};
-        const auto iter = std::ranges::find_if(asConst(m_moveStorageQueue)
-            , [&nativeHandle](const MoveStorageJob &job)
-        {
-            return job.torrentHandle == nativeHandle;
-        });
-        if (iter != m_moveStorageQueue.cend())
+        const bool hasMoveJob = std::ranges::any_of(asConst(m_activeMoveStorageJobs), [&nativeHandle](const MoveStorageJob &job)
+            {
+                return job.torrentHandle == nativeHandle;
+            })
+            || std::ranges::any_of(asConst(m_moveStorageQueue), [&nativeHandle](const MoveStorageJob &job)
+            {
+                return job.torrentHandle == nativeHandle;
+            });
+        if (hasMoveJob)
         {
             // We shouldn't actually remove torrent until existing "move storage jobs" are done
             torrentQueuePositionBottom(nativeHandle);
@@ -2543,11 +2565,9 @@ bool SessionImpl::removeTorrent(const TorrentID &id, const TorrentRemoveOption d
     {
         m_removingTorrents[torrentID] = {torrentName, torrent->actualStorageLocation(), torrent->actualFilePaths(), deleteOption};
 
-        if (m_moveStorageQueue.size() > 1)
         {
-            // Delete "move storage job" for the deleted torrent
-            // (note: we shouldn't delete active job)
-            const auto iter = std::ranges::find_if(std::views::drop(asConst(m_moveStorageQueue), 1)
+            // Delete pending "move storage job" for the deleted torrent (active jobs must complete)
+            const auto iter = std::ranges::find_if(asConst(m_moveStorageQueue)
                 , [torrent](const MoveStorageJob &job)
             {
                 return job.torrentHandle == torrent->nativeHandle();
@@ -3243,20 +3263,19 @@ void SessionImpl::saveResumeData()
         catch (const std::exception &) {}
     }
 
-    // clear queued storage move jobs except the current ongoing one
-    if (m_moveStorageQueue.size() > 1)
-        m_moveStorageQueue.resize(1);
+    // clear pending storage move jobs; active ones must finish
+    m_moveStorageQueue.clear();
 
     QElapsedTimer timer;
     timer.start();
 
-    while ((m_numResumeData > 0) || !m_moveStorageQueue.isEmpty() || m_needSaveTorrentsQueue)
+    while ((m_numResumeData > 0) || !m_activeMoveStorageJobs.isEmpty() || m_needSaveTorrentsQueue)
     {
         const lt::seconds waitTime {5};
         const lt::seconds expireTime {30};
 
         // only terminate when no storage is moving
-        if (timer.hasExpired(lt::total_milliseconds(expireTime)) && m_moveStorageQueue.isEmpty())
+        if (timer.hasExpired(lt::total_milliseconds(expireTime)) && m_activeMoveStorageJobs.isEmpty())
         {
             LogMsg(tr("Aborted saving resume data. Number of outstanding torrents: %1").arg(QString::number(m_numResumeData))
                 , Log::CRITICAL);
@@ -5404,11 +5423,14 @@ bool SessionImpl::addMoveTorrentStorageJob(TorrentImpl *torrent, const Path &new
 
     const lt::torrent_handle torrentHandle = torrent->nativeHandle();
     const Path currentLocation = torrent->actualStorageLocation();
-    const bool torrentHasActiveJob = !m_moveStorageQueue.isEmpty() && (m_moveStorageQueue.constFirst().torrentHandle == torrentHandle);
-
-    if (m_moveStorageQueue.size() > 1)
+    const bool torrentHasActiveJob = std::ranges::any_of(asConst(m_activeMoveStorageJobs)
+            , [&torrentHandle](const MoveStorageJob &job)
     {
-        const auto iter = std::ranges::find_if(std::views::drop(asConst(m_moveStorageQueue), 1)
+        return job.torrentHandle == torrentHandle;
+    });
+
+    {
+        const auto iter = std::ranges::find_if(asConst(m_moveStorageQueue)
                 , [&torrentHandle](const MoveStorageJob &job)
         {
             return job.torrentHandle == torrentHandle;
@@ -5416,7 +5438,7 @@ bool SessionImpl::addMoveTorrentStorageJob(TorrentImpl *torrent, const Path &new
 
         if (iter != m_moveStorageQueue.cend())
         {
-            // remove existing inactive job
+            // remove existing pending job
             torrent->handleMoveStorageJobFinished(currentLocation, iter->context, torrentHasActiveJob);
             LogMsg(tr("Torrent move canceled. Torrent: \"%1\". Source: \"%2\". Destination: \"%3\"").arg(torrent->name(), currentLocation.toString(), iter->path.toString()));
             m_moveStorageQueue.erase(iter);
@@ -5427,7 +5449,12 @@ bool SessionImpl::addMoveTorrentStorageJob(TorrentImpl *torrent, const Path &new
     {
         // if there is active job for this torrent prevent creating meaningless
         // job that will move torrent to the same location as current one
-        if (m_moveStorageQueue.constFirst().path == newPath)
+        const auto activeIter = std::ranges::find_if(asConst(m_activeMoveStorageJobs)
+                , [&torrentHandle](const MoveStorageJob &job)
+        {
+            return job.torrentHandle == torrentHandle;
+        });
+        if (activeIter->path == newPath)
         {
             LogMsg(tr("Failed to enqueue torrent move. Torrent: \"%1\". Source: \"%2\". Destination: \"%3\". Reason: torrent is currently moving to the destination")
                    .arg(torrent->name(), currentLocation.toString(), newPath.toString()));
@@ -5444,12 +5471,26 @@ bool SessionImpl::addMoveTorrentStorageJob(TorrentImpl *torrent, const Path &new
         }
     }
 
-    const MoveStorageJob moveStorageJob {torrentHandle, newPath, mode, context};
-    m_moveStorageQueue << moveStorageJob;
+    const MoveStorageJob moveStorageJob {torrentHandle, currentLocation, newPath, mode, context};
+
+    // Same-drive moves are prioritized: insert before any cross-drive pending jobs
+    const bool isSameDriveMove = (storageDrive(currentLocation) == storageDrive(newPath));
+    if (isSameDriveMove)
+    {
+        const auto insertPos = std::ranges::find_if(m_moveStorageQueue, [](const MoveStorageJob &j)
+        {
+            return storageDrive(j.sourcePath) != storageDrive(j.path);
+        });
+        m_moveStorageQueue.insert(insertPos, moveStorageJob);
+    }
+    else
+    {
+        m_moveStorageQueue << moveStorageJob;
+    }
+
     LogMsg(tr("Enqueued torrent move. Torrent: \"%1\". Source: \"%2\". Destination: \"%3\"").arg(torrent->name(), currentLocation.toString(), newPath.toString()));
 
-    if (m_moveStorageQueue.size() == 1)
-        moveTorrentStorage(moveStorageJob);
+    dispatchMoveStorageJobs();
 
     return true;
 }
@@ -5478,19 +5519,64 @@ void SessionImpl::moveTorrentStorage(const MoveStorageJob &job) const
     job.torrentHandle.move_storage(job.path.toString().toStdString(), toNative(job.mode));
 }
 
-void SessionImpl::handleMoveTorrentStorageJobFinished(const Path &newPath)
+bool SessionImpl::moveStorageJobConflicts(const MoveStorageJob &pendingJob) const
 {
-    const MoveStorageJob finishedJob = m_moveStorageQueue.takeFirst();
-    if (!m_moveStorageQueue.isEmpty())
-        moveTorrentStorage(m_moveStorageQueue.constFirst());
+    const QString pendingSrcDrive = storageDrive(pendingJob.sourcePath);
+    const QString pendingDstDrive = storageDrive(pendingJob.path);
 
+    for (const MoveStorageJob &activeJob : asConst(m_activeMoveStorageJobs))
+    {
+        const QString activeSrcDrive = storageDrive(activeJob.sourcePath);
+        const QString activeDstDrive = storageDrive(activeJob.path);
+        if (pendingSrcDrive == activeSrcDrive || pendingSrcDrive == activeDstDrive
+                || pendingDstDrive == activeSrcDrive || pendingDstDrive == activeDstDrive)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SessionImpl::dispatchMoveStorageJobs()
+{
+    auto it = m_moveStorageQueue.begin();
+    while (it != m_moveStorageQueue.end())
+    {
+        if (!moveStorageJobConflicts(*it))
+        {
+            m_activeMoveStorageJobs << *it;
+            moveTorrentStorage(*it);
+            it = m_moveStorageQueue.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void SessionImpl::handleMoveTorrentStorageJobFinished(const MoveStorageJob &finishedJob, const Path &newPath)
+{
+    m_activeMoveStorageJobs.removeIf([&finishedJob](const MoveStorageJob &job)
+    {
+        return job.torrentHandle == finishedJob.torrentHandle;
+    });
+
+    // Check pending queue for this torrent's outstanding job
     const auto iter = std::ranges::find_if(asConst(m_moveStorageQueue)
             , [&finishedJob](const MoveStorageJob &job)
     {
         return job.torrentHandle == finishedJob.torrentHandle;
     });
+    // Check active list too (shouldn't happen, but be safe)
+    const auto activeIter = std::ranges::find_if(asConst(m_activeMoveStorageJobs)
+            , [&finishedJob](const MoveStorageJob &job)
+    {
+        return job.torrentHandle == finishedJob.torrentHandle;
+    });
 
-    const bool torrentHasOutstandingJob = (iter != m_moveStorageQueue.cend());
+    const bool torrentHasOutstandingJob = (iter != m_moveStorageQueue.cend())
+            || (activeIter != m_activeMoveStorageJobs.cend());
 
     TorrentImpl *torrent = getTorrent(finishedJob.torrentHandle);
     if (torrent)
@@ -5506,6 +5592,8 @@ void SessionImpl::handleMoveTorrentStorageJobFinished(const Path &newPath)
         if (removingTorrentData.removeOption == TorrentRemoveOption::KeepContent)
             m_nativeSession->remove_torrent(nativeHandle, lt::session::delete_partfile);
     }
+
+    dispatchMoveStorageJobs();
 }
 
 void SessionImpl::processPendingFinishedTorrents()
@@ -6303,11 +6391,17 @@ void SessionImpl::handleAlertsDroppedAlert(const lt::alerts_dropped_alert *alert
 
 void SessionImpl::handleStorageMovedAlert(const lt::storage_moved_alert *alert)
 {
-    Q_ASSERT(!m_moveStorageQueue.isEmpty());
+    Q_ASSERT(!m_activeMoveStorageJobs.isEmpty());
 
-    const MoveStorageJob &currentJob = m_moveStorageQueue.constFirst();
-    Q_ASSERT(currentJob.torrentHandle == alert->handle);
+    const lt::torrent_handle alertHandle = alert->handle;
+    const auto jobIter = std::ranges::find_if(asConst(m_activeMoveStorageJobs)
+            , [&alertHandle](const MoveStorageJob &job)
+    {
+        return job.torrentHandle == alertHandle;
+    });
+    Q_ASSERT(jobIter != m_activeMoveStorageJobs.cend());
 
+    const MoveStorageJob currentJob = *jobIter;
     const Path newPath {QString::fromUtf8(alert->storage_path())};
     Q_ASSERT(newPath == currentJob.path);
 
@@ -6315,15 +6409,22 @@ void SessionImpl::handleStorageMovedAlert(const lt::storage_moved_alert *alert)
     const QString torrentName = (torrent ? torrent->name() : getInfoHash(currentJob.torrentHandle).toTorrentID().toString());
     LogMsg(tr("Moved torrent successfully. Torrent: \"%1\". Destination: \"%2\"").arg(torrentName, newPath.toString()));
 
-    handleMoveTorrentStorageJobFinished(newPath);
+    handleMoveTorrentStorageJobFinished(currentJob, newPath);
 }
 
 void SessionImpl::handleStorageMovedFailedAlert(const lt::storage_moved_failed_alert *alert)
 {
-    Q_ASSERT(!m_moveStorageQueue.isEmpty());
+    Q_ASSERT(!m_activeMoveStorageJobs.isEmpty());
 
-    const MoveStorageJob &currentJob = m_moveStorageQueue.constFirst();
-    Q_ASSERT(currentJob.torrentHandle == alert->handle);
+    const lt::torrent_handle alertHandle = alert->handle;
+    const auto jobIter = std::ranges::find_if(asConst(m_activeMoveStorageJobs)
+            , [&alertHandle](const MoveStorageJob &job)
+    {
+        return job.torrentHandle == alertHandle;
+    });
+    Q_ASSERT(jobIter != m_activeMoveStorageJobs.cend());
+
+    const MoveStorageJob currentJob = *jobIter;
 
     TorrentImpl *torrent = getTorrent(currentJob.torrentHandle);
     const QString torrentName = (torrent ? torrent->name() : getInfoHash(currentJob.torrentHandle).toTorrentID().toString());
@@ -6333,7 +6434,7 @@ void SessionImpl::handleStorageMovedFailedAlert(const lt::storage_moved_failed_a
     LogMsg(tr("Failed to move torrent. Torrent: \"%1\". Source: \"%2\". Destination: \"%3\". Reason: \"%4\"")
            .arg(torrentName, currentLocation.toString(), currentJob.path.toString(), errorMessage), Log::WARNING);
 
-    handleMoveTorrentStorageJobFinished(currentLocation);
+    handleMoveTorrentStorageJobFinished(currentJob, currentLocation);
 }
 
 void SessionImpl::handleStateUpdateAlert(const lt::state_update_alert *alert)
